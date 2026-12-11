@@ -165,6 +165,7 @@ fn clone_file(
         source_volume.cluster_size.try_into().unwrap(),
     );
 
+    set_sparse(dest_file_handle, true)?;
     set_file_size(dest_file_handle, clone_len)?;
 
     match duplicate_extents(
@@ -190,6 +191,10 @@ fn clone_file(
         set_file_size(dest_file_handle, source_file_size)?;
     }
 
+    if !get_file_sparse_status(source_file_handle)? {
+        set_sparse(dest_file_handle, false)?;
+    }
+
     Ok(())
 }
 
@@ -212,10 +217,6 @@ fn apply_compatibility_attributes(
     source_file_handle: &OwnedHandle,
     dest_file_handle: &OwnedHandle,
 ) -> Result<(), windows::core::Error> {
-    if get_file_sparse_status(source_file_handle)? {
-        set_sparse(dest_file_handle, true)?;
-    }
-
     let integrity_info = get_integrity_info(source_file_handle)?;
     let _ = set_integrity_info(dest_file_handle, integrity_info);
 
@@ -862,5 +863,23 @@ mod tests {
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 128 * 1024);
         let dest_handle = open_file(dest.to_str().unwrap()).unwrap();
         assert!(get_file_sparse_status(&dest_handle).unwrap());
+    }
+
+    #[test]
+    fn should_clear_sparse_flag_on_normal_cloned_file() {
+        let temp_dir = Builder::new()
+            .prefix("cow_non_sparse")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let src = temp_dir.path().join("src.dat");
+        let dest = temp_dir.path().join("dest.dat");
+        let content = vec![0x5Au8; 64 * 1024];
+
+        create_test_file(&src, &content);
+        reflink_sync(src.to_str().unwrap(), dest.to_str().unwrap()).unwrap();
+
+        assert_eq!(read_file(&dest), content);
+        let dest_handle = open_file(dest.to_str().unwrap()).unwrap();
+        assert!(!get_file_sparse_status(&dest_handle).unwrap());
     }
 }
