@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2021"
 description = "Copy-On-Write Rust implementation."
 license = "MIT"
+repository = "https://github.com/nachoaldamav/CopyOnWrite"
 
 [dependencies]
 env_logger = { version = "0.10.0", features = ["auto-color", "color"] }

@@ -29,3 +29,7 @@ use copy_on_write::reflink_file_sync;
 
 reflink_file_sync(src, dst);
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE) for details.
