@@ -11,10 +11,12 @@ use windows::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileBasicInfo, FileEndOfFileInfo, GetDiskFreeSpaceW, GetFileInformationByHandleEx,
-    GetFileSizeEx, GetVolumeInformationW, GetVolumePathNameW, SetFileInformationByHandle,
-    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO,
-    FILE_END_OF_FILE_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FileBasicInfo, FileDispositionInfo, FileEndOfFileInfo, GetDiskFreeSpaceW,
+    GetFileInformationByHandleEx, GetFileSizeEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    SetFileInformationByHandle, CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_END_OF_FILE_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_GUID,
 };
 use windows::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_SET_SPARSE_BUFFER, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
@@ -26,7 +28,10 @@ use windows::Win32::System::IO::DeviceIoControl;
 
 pub fn reflink_sync(src: &str, dest: &str) -> io::Result<()> {
     let source_file_handle = open_file(src).map_err(windows_error_to_io_error)?;
-    let source_volume = get_volume_info_for_path(src).map_err(windows_error_to_io_error)?;
+    let source_volume_id =
+        get_volume_id_for_handle(&source_file_handle, src).map_err(windows_error_to_io_error)?;
+    let source_volume =
+        get_volume_info_for_volume_id(&source_volume_id).map_err(windows_error_to_io_error)?;
 
     if !source_volume.supports_cow {
         return Err(io::Error::other(
@@ -34,19 +39,26 @@ pub fn reflink_sync(src: &str, dest: &str) -> io::Result<()> {
         ));
     }
 
-    let dest_volume_root = get_volume_root_for_path(dest).map_err(windows_error_to_io_error)?;
-    if source_volume.volume_root != dest_volume_root {
+    let dest_file_handle = create_file(dest).map_err(windows_error_to_io_error)?;
+
+    let dest_volume_id = match get_volume_id_for_handle(&dest_file_handle, dest) {
+        Ok(volume_id) => volume_id,
+        Err(error) => {
+            let _ = mark_file_for_deletion(&dest_file_handle);
+            return Err(windows_error_to_io_error(error));
+        }
+    };
+
+    if source_volume.volume_id != dest_volume_id {
+        let _ = mark_file_for_deletion(&dest_file_handle);
         return Err(io::Error::other(
             "Source and destination must be on the same volume",
         ));
     }
 
-    let dest_file_handle = create_file(dest).map_err(windows_error_to_io_error)?;
-
     let result = clone_file(&source_file_handle, &dest_file_handle, &source_volume);
     if let Err(error) = result {
-        drop(dest_file_handle);
-        let _ = std::fs::remove_file(dest);
+        let _ = mark_file_for_deletion(&dest_file_handle);
         return Err(windows_error_to_io_error(error));
     }
 
@@ -107,7 +119,7 @@ fn create_file(file_path: &str) -> Result<OwnedHandle, windows::core::Error> {
     unsafe {
         let file_handle = CreateFileW(
             PCWSTR(wide_file_path.as_ptr()),
-            GENERIC_WRITE.0 | GENERIC_READ.0,
+            GENERIC_WRITE.0 | GENERIC_READ.0 | DELETE.0,
             FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             CREATE_NEW,
@@ -120,6 +132,21 @@ fn create_file(file_path: &str) -> Result<OwnedHandle, windows::core::Error> {
         } else {
             Ok(OwnedHandle(file_handle))
         }
+    }
+}
+
+fn mark_file_for_deletion(file_handle: &OwnedHandle) -> Result<(), windows::core::Error> {
+    let mut disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: BOOLEAN(1),
+    };
+
+    unsafe {
+        SetFileInformationByHandle(
+            file_handle.as_raw(),
+            FileDispositionInfo,
+            &mut disposition as *mut _ as *const c_void,
+            size_of::<FILE_DISPOSITION_INFO>().try_into().unwrap(),
+        )
     }
 }
 
@@ -327,15 +354,15 @@ fn set_file_size(file_handle: &OwnedHandle, file_size: u64) -> Result<(), window
 struct VolumeInfo {
     supports_cow: bool,
     cluster_size: u64,
-    volume_root: String,
+    volume_id: String,
 }
 
 impl VolumeInfo {
-    fn new(supports_cow: bool, cluster_size: u64, volume_root: String) -> Self {
+    fn new(supports_cow: bool, cluster_size: u64, volume_id: String) -> Self {
         Self {
             supports_cow,
             cluster_size,
-            volume_root,
+            volume_id,
         }
     }
 }
@@ -349,17 +376,21 @@ lazy_static::lazy_static! {
     static ref VOLUME_INFO_CACHE: Mutex<HashMap<String, VolumeInfo>> = Mutex::new(HashMap::new());
 }
 
+#[cfg(test)]
 fn get_volume_info_for_path(path: &str) -> Result<VolumeInfo, windows::core::Error> {
-    let volume_root = get_volume_root_for_path(path)?;
+    let volume_id = get_volume_id_for_path(path)?;
+    get_volume_info_for_volume_id(&volume_id)
+}
 
+fn get_volume_info_for_volume_id(volume_id: &str) -> Result<VolumeInfo, windows::core::Error> {
     {
         let cache = VOLUME_INFO_CACHE.lock().unwrap();
-        if let Some(cached_info) = cache.get(&volume_root) {
+        if let Some(cached_info) = cache.get(volume_id) {
             return Ok(cached_info.clone());
         }
     }
 
-    let wide_path = U16CString::from_str(&volume_root).unwrap();
+    let wide_path = U16CString::from_str(volume_id).unwrap();
 
     let mut volume_name = vec![0u16; 260];
     let mut volume_serial_number: u32 = 0;
@@ -396,54 +427,76 @@ fn get_volume_info_for_path(path: &str) -> Result<VolumeInfo, windows::core::Err
     }
 
     let cluster_size = sectors_per_cluster as u64 * bytes_per_sector as u64;
-    let volume_info = VolumeInfo::new(supports_cow, cluster_size, volume_root.clone());
+    let volume_info = VolumeInfo::new(supports_cow, cluster_size, volume_id.to_string());
 
     {
         let mut cache = VOLUME_INFO_CACHE.lock().unwrap();
-        cache.insert(volume_root, volume_info.clone());
+        cache.insert(volume_id.to_string(), volume_info.clone());
     }
 
     Ok(volume_info)
 }
 
-fn get_volume_root_for_path(path: &str) -> Result<String, windows::core::Error> {
-    if let Some(volume_root) = parse_volume_root(path) {
-        return Ok(volume_root);
+fn get_volume_id_for_handle(
+    file_handle: &OwnedHandle,
+    fallback_path: &str,
+) -> Result<String, windows::core::Error> {
+    let mut buffer = vec![0u16; 260];
+
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file_handle.as_raw(), &mut buffer, VOLUME_NAME_GUID)
+        };
+        if len == 0 {
+            break;
+        }
+
+        let len = len as usize;
+        if len < buffer.len() {
+            let final_path = String::from_utf16_lossy(&buffer[..len]);
+            if let Some(volume_guid) = extract_volume_guid_root(&final_path) {
+                return Ok(volume_guid);
+            }
+            break;
+        }
+
+        buffer.resize(len + 1, 0);
     }
 
-    let wide_path = U16CString::from_str(path).unwrap();
-    let mut volume_root = vec![0u16; 260];
-
-    unsafe {
-        GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut volume_root)?;
-    }
-
-    Ok(wide_buffer_to_string(&volume_root))
+    get_volume_id_for_path(fallback_path)
 }
 
-fn parse_volume_root(path: &str) -> Option<String> {
-    let path = path.replace('/', "\\");
-    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-    let path = path.strip_prefix(r"\\.\").unwrap_or(path);
+fn get_volume_id_for_path(path: &str) -> Result<String, windows::core::Error> {
+    let wide_path = U16CString::from_str(path).unwrap();
+    let mut mount_point = vec![0u16; path.encode_utf16().count().max(260) + 16];
 
-    if path.len() >= 3 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'\\' {
-        let drive = path.chars().next()?.to_ascii_uppercase();
-        return Some(format!("{drive}:\\"));
+    unsafe {
+        GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut mount_point)?;
     }
 
-    let unc = match path.strip_prefix(r"UNC\") {
-        Some(unc) => unc,
-        None => path.strip_prefix(r"\\")?,
-    };
-    let mut parts = unc.split('\\');
-    let server = parts.next()?;
-    let share = parts.next()?;
+    let mount_point_str = wide_buffer_to_string(&mount_point);
+    let wide_mount_point = U16CString::from_str(&mount_point_str).unwrap();
+    let mut volume_name = vec![0u16; 64];
 
-    if server.is_empty() || share.is_empty() {
-        None
-    } else {
-        Some(format!(r"\\{server}\{share}\"))
+    if unsafe {
+        GetVolumeNameForVolumeMountPointW(PCWSTR(wide_mount_point.as_ptr()), &mut volume_name)
     }
+    .is_ok()
+    {
+        return Ok(wide_buffer_to_string(&volume_name).to_ascii_lowercase());
+    }
+
+    Ok(mount_point_str.to_ascii_lowercase())
+}
+
+fn extract_volume_guid_root(final_path: &str) -> Option<String> {
+    let rest = final_path.strip_prefix(r"\\?\")?;
+    let lower_rest = rest.to_ascii_lowercase();
+    if !lower_rest.starts_with("volume{") {
+        return None;
+    }
+    let brace_end = lower_rest.find("}\\")?;
+    Some(format!(r"\\?\{}\", &lower_rest[..=brace_end]))
 }
 
 fn wide_buffer_to_string(buffer: &[u16]) -> String {
@@ -615,23 +668,16 @@ mod tests {
     }
 
     #[test]
-    fn should_parse_common_volume_roots_without_syscall() {
+    fn should_extract_volume_guid_root() {
         assert_eq!(
-            parse_volume_root(r"e:\code\file.txt").unwrap(),
-            String::from(r"E:\")
+            extract_volume_guid_root(
+                r"\\?\Volume{12345678-1234-1234-1234-1234567890AB}\code\file.txt"
+            )
+            .unwrap(),
+            String::from(r"\\?\volume{12345678-1234-1234-1234-1234567890ab}\")
         );
-        assert_eq!(
-            parse_volume_root(r"\\?\E:\code\file.txt").unwrap(),
-            String::from(r"E:\")
-        );
-        assert_eq!(
-            parse_volume_root(r"\\server\share\dir\file.txt").unwrap(),
-            String::from(r"\\server\share\")
-        );
-        assert_eq!(
-            parse_volume_root(r"\\?\UNC\server\share\dir\file.txt").unwrap(),
-            String::from(r"\\server\share\")
-        );
+        assert!(extract_volume_guid_root(r"\\?\UNC\server\share\dir\file.txt").is_none());
+        assert!(extract_volume_guid_root(r"E:\code\file.txt").is_none());
     }
 
     #[test]
@@ -715,13 +761,84 @@ mod tests {
         let src_volume = get_volume_info_for_path(src.to_str().unwrap()).unwrap();
         let dest_volume = get_volume_info_for_path(dest.to_str().unwrap()).unwrap();
 
-        if src_volume.volume_root == dest_volume.volume_root {
+        if src_volume.volume_id == dest_volume.volume_id {
             return;
         }
 
         create_test_file(&src, b"cross volume");
         let error = reflink_sync(src.to_str().unwrap(), dest.to_str().unwrap()).unwrap_err();
         assert!(error.to_string().contains("same volume"));
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn should_mark_created_file_for_deletion_on_close() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("delete-on-close.dat");
+
+        let file_handle = create_file(file_path.to_str().unwrap()).unwrap();
+        assert!(file_path.exists());
+        mark_file_for_deletion(&file_handle).unwrap();
+        drop(file_handle);
+
+        assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn should_reflink_through_directory_junction_across_drive_letters() {
+        let refs_dir = Builder::new()
+            .prefix("cow_junction_target")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let junction = other_dir.path().join("refs-junction");
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                refs_dir.path().to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let src = refs_dir.path().join("src.dat");
+        let dest = junction.join("dest.dat");
+        let content = b"reflink through junction";
+        create_test_file(&src, content);
+
+        let result = reflink_sync(src.to_str().unwrap(), dest.to_str().unwrap());
+        let _ = std::fs::remove_dir(&junction);
+        result.unwrap();
+
+        assert_eq!(read_file(&refs_dir.path().join("dest.dat")), content);
+    }
+
+    #[test]
+    fn should_reflink_through_volume_mount_point_when_configured() {
+        let Some(mount_point) = std::env::var_os("COW_TEST_MOUNT_POINT") else {
+            return;
+        };
+
+        let refs_dir = Builder::new()
+            .prefix("cow_mount_src")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let mount_dir = Builder::new()
+            .prefix("cow_mount_dest")
+            .tempdir_in(mount_point)
+            .unwrap();
+
+        let src = refs_dir.path().join("src.dat");
+        let dest = mount_dir.path().join("dest.dat");
+        let content = b"reflink across volume mount point";
+        create_test_file(&src, content);
+
+        reflink_sync(src.to_str().unwrap(), dest.to_str().unwrap()).unwrap();
+        assert_eq!(read_file(&dest), content);
     }
 
     #[test]

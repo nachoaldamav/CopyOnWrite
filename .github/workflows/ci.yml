@@ -81,6 +81,7 @@ jobs:
       - name: Mount ReFS VHDX
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Path "C:\refs-mount" -Force | Out-Null
           $vhdx = "C:\cow-refs.vhdx"
           $script = @"
           create vdisk file="$vhdx" maximum=2048 type=expandable
@@ -90,6 +91,7 @@ jobs:
           create partition primary
           format fs=refs quick label="CoWTest"
           assign letter=R
+          assign mount=C:\refs-mount
           "@
           $scriptPath = Join-Path $env:TEMP "mount-refs.txt"
           Set-Content -Path $scriptPath -Value $script -Encoding Ascii
@@ -111,6 +113,7 @@ jobs:
         working-directory: R:\repo
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}\target
+          COW_TEST_MOUNT_POINT: C:\refs-mount
         run: cargo test
 
   macos:
