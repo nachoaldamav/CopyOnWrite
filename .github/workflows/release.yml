@@ -5,23 +5,19 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v7
 
-    - name: Install Rust
-      uses: actions-rs/toolchain@v1
-      with:
-        profile: minimal
-        toolchain: stable
-        override: true
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-    - name: Publish to crates.io
-      uses: actions-rs/cargo@v1
-      with:
-        command: publish
-        args: --token ${{ secrets.CRATES_KEY }}
+      - name: Publish to crates.io
+        run: cargo publish --token "${{ secrets.CRATES_KEY }}"
